@@ -1,0 +1,43 @@
+name: Publish Scheduled Instagram Reels
+
+on:
+  schedule:
+    # 07:30 UTC = 13:00 IST (1:00 PM Asia/Kolkata) daily
+    - cron: '30 7 * * *'
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: 'Optional IST date (YYYY-MM-DD) to publish manually, e.g. 2026-12-28'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  publish-reel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Publish today's scheduled Reel via Composio
+        env:
+          COMPOSIO_API_KEY: ${{ secrets.COMPOSIO_API_KEY }}
+          TARGET_DATE: ${{ github.event.inputs.target_date }}
+        run: python .github/scripts/publish_reels.py
+
+      - name: Commit updated schedule.json if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet schedule.json; then
+            git add schedule.json
+            git commit -m "chore: mark scheduled reel published"
+            git push
+          fi
