@@ -6,40 +6,80 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 SCHEDULE_PATH = "schedule.json"
-COMPOSIO_BASE = "https://backend.composio.dev/api/v3.1/tools/execute"
+MCP_URL = "https://connect.composio.dev/mcp"
 
 
-def call_composio(api_key: str, connected_account_id: str, tool_slug: str, arguments: dict) -> dict:
-    url = f"{COMPOSIO_BASE}/{tool_slug}"
-    payload = json.dumps({
-        "connected_account_id": connected_account_id,
-        "arguments": arguments,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "x-api-key": api_key,
+class ConnectMCPClient:
+    def __init__(self, consumer_api_key: str) -> None:
+        self.api_key = consumer_api_key
+        self.mcp_session_id = None
+        self.req_id = 0
+
+    def _rpc(self, method: str, params: dict | None = None) -> dict:
+        self.req_id += 1
+        body = {"jsonrpc": "2.0", "id": self.req_id, "method": method}
+        if params is not None:
+            body["params"] = params
+        headers = {
+            "x-consumer-api-key": self.api_key,
             "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
             "User-Agent": "pavitramaahar-reel-scheduler/1.0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=240) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        body = err.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"{tool_slug} failed ({err.code}): {body}") from err
+        }
+        if self.mcp_session_id:
+            headers["mcp-session-id"] = self.mcp_session_id
 
+        req = urllib.request.Request(
+            MCP_URL,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=240) as resp:
+                sid = resp.headers.get("mcp-session-id")
+                if sid:
+                    self.mcp_session_id = sid
+                raw = resp.read().decode("utf-8")
+                ctype = resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as err:
+            err_body = err.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"MCP {method} failed ({err.code}): {err_body}") from err
 
-def extract_data(resp: dict) -> dict:
-    if isinstance(resp, dict):
-        if "data" in resp and isinstance(resp["data"], dict):
-            return resp["data"]
-        if "response_data" in resp and isinstance(resp["response_data"], dict):
-            return resp["response_data"]
-    return resp
+        if "text/event-stream" in ctype:
+            parsed = None
+            for line in raw.splitlines():
+                if line.startswith("data:"):
+                    chunk = line[5:].strip()
+                    if chunk:
+                        parsed = json.loads(chunk)
+            if not parsed:
+                raise RuntimeError(f"Empty SSE response from MCP {method}: {raw[:300]}")
+        else:
+            parsed = json.loads(raw)
+
+        if "error" in parsed:
+            raise RuntimeError(f"MCP error in {method}: {parsed['error']}")
+        return parsed.get("result", {})
+
+    def initialize(self) -> None:
+        self._rpc(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pavitramaahar-reel-scheduler", "version": "1.0"},
+            },
+        )
+
+    def call_tool(self, name: str, arguments: dict) -> dict:
+        result = self._rpc("tools/call", {"name": name, "arguments": arguments})
+        if result.get("isError"):
+            raise RuntimeError(f"Tool {name} returned error: {result}")
+        for block in result.get("content", []):
+            if block.get("type") == "text":
+                return json.loads(block["text"])
+        return result
 
 
 def main() -> int:
@@ -66,17 +106,51 @@ def main() -> int:
     account_id = schedule["composio_account"]
     ig_user_id = schedule["ig_user_id"]
 
-    # Check recent posts to prevent duplicate publishing
-    recent = extract_data(call_composio(
-        api_key,
-        account_id,
+    mcp = ConnectMCPClient(api_key)
+    mcp.initialize()
+
+    search_res = mcp.call_tool(
+        "COMPOSIO_SEARCH_TOOLS",
+        {
+            "queries": [
+                {
+                    "use_case": "create and publish Instagram Reel and get media permalink",
+                    "known_fields": f"ig_user_id: {ig_user_id}, media_type: REELS",
+                }
+            ],
+            "session": {"generate_id": True},
+        },
+    )
+    session_id = search_res["data"]["session"]["id"]
+
+    def run_ig(tool_slug: str, arguments: dict) -> dict:
+        res = mcp.call_tool(
+            "COMPOSIO_MULTI_EXECUTE_TOOL",
+            {
+                "session_id": session_id,
+                "sync_response_to_workbench": False,
+                "tools": [
+                    {
+                        "tool_slug": tool_slug,
+                        "account": account_id,
+                        "arguments": arguments,
+                    }
+                ],
+            },
+        )
+        entry = res["data"]["results"][0]["response"]
+        if not entry.get("successful"):
+            raise RuntimeError(f"{tool_slug} failed: {entry}")
+        return entry.get("data", {})
+
+    recent = run_ig(
         "INSTAGRAM_GET_IG_USER_MEDIA",
         {
             "ig_user_id": ig_user_id,
             "limit": 10,
             "fields": "id,caption,media_type,media_product_type,permalink,timestamp",
         },
-    ))
+    )
     first_line = item["caption"].splitlines()[0].strip()
     for post in recent.get("data", []):
         if first_line and first_line in (post.get("caption") or ""):
@@ -91,9 +165,7 @@ def main() -> int:
             return 0
 
     print(f"Creating Reel container for {item['file']}...")
-    container = extract_data(call_composio(
-        api_key,
-        account_id,
+    container = run_ig(
         "INSTAGRAM_POST_IG_USER_MEDIA",
         {
             "ig_user_id": ig_user_id,
@@ -102,16 +174,14 @@ def main() -> int:
             "video_url": item["video_url"],
             "caption": item["caption"],
         },
-    ))
+    )
     creation_id = container.get("id")
     if not creation_id:
         raise RuntimeError(f"Missing container id in response: {container}")
     print(f"Container created: {creation_id}")
 
     print("Publishing Reel container...")
-    published = extract_data(call_composio(
-        api_key,
-        account_id,
+    published = run_ig(
         "INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH",
         {
             "ig_user_id": ig_user_id,
@@ -119,17 +189,12 @@ def main() -> int:
             "max_wait_seconds": 180,
             "poll_interval_seconds": 4,
         },
-    ))
+    )
     media_id = published.get("id")
     if not media_id:
         raise RuntimeError(f"Missing published media_id in response: {published}")
 
-    details = extract_data(call_composio(
-        api_key,
-        account_id,
-        "INSTAGRAM_GET_IG_MEDIA",
-        {"ig_media_id": media_id},
-    ))
+    details = run_ig("INSTAGRAM_GET_IG_MEDIA", {"ig_media_id": media_id})
     permalink = details.get("permalink")
     print(f"Published live: media_id={media_id}, permalink={permalink}")
 
