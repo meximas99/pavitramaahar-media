@@ -2,8 +2,8 @@ name: Publish Scheduled Instagram Reels
 
 on:
   schedule:
-    # 07:30 UTC = 13:00 IST (1:00 PM Asia/Kolkata) daily
-    - cron: '30 7 * * *'
+    # 14:15 UTC = 19:45 IST (7:45 PM Asia/Kolkata) daily
+    - cron: '15 14 * * *'
   workflow_dispatch:
     inputs:
       target_date:
