@@ -91,14 +91,17 @@ def main() -> int:
         schedule = json.load(f)
 
     ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
-    target_date = os.environ.get("TARGET_DATE", "").strip() or ist_now.strftime("%Y-%m-%d")
+    explicit_date = os.environ.get("TARGET_DATE", "").strip()
+    target_date = explicit_date or ist_now.strftime("%Y-%m-%d")
     print(f"Checking schedule for IST date: {target_date}")
 
-    item = next(
-        (entry for entry in schedule.get("items", [])
-         if entry.get("date_ist") == target_date and entry.get("status") == "pending"),
-        None,
-    )
+    pending = [
+        entry for entry in schedule.get("items", [])
+        if entry.get("status") == "pending"
+        and (entry.get("date_ist") == explicit_date if explicit_date else (entry.get("date_ist") or "") <= target_date)
+    ]
+    pending.sort(key=lambda e: e.get("date_ist") or "")
+    item = pending[0] if pending else None
     if not item:
         print(f"No pending Reel scheduled for {target_date}. Exiting cleanly.")
         return 0
